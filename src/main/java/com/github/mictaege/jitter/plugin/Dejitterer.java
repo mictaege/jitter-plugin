@@ -541,8 +541,20 @@ public final class Dejitterer implements AutoCloseable {
     }
 
     private boolean hasValueGateAncestor(final CompilationUnit cu, final Node node) {
+        return hasValueGateAncestorWithin(cu, null, node);
+    }
+
+    /**
+     * Whether the node has a value-gate call ancestor below the given boundary. With a
+     * null boundary the search runs to the compilation-unit root; with a branch as
+     * boundary it stops there, so only the outermost nested gate calls of that branch
+     * are expanded directly (deeper ones are handled by the recursion in
+     * {@link #valueGateBranchText}).
+     */
+    private boolean hasValueGateAncestorWithin(final CompilationUnit cu, final Node boundary,
+                                               final Node node) {
         Node parent = node.getParentNode().orElse(null);
-        while (parent != null) {
+        while (parent != null && parent != boundary) {
             if (parent instanceof MethodCallExpr && isValueGateCall(cu, (MethodCallExpr) parent)) {
                 return true;
             }
@@ -601,6 +613,7 @@ public final class Dejitterer implements AutoCloseable {
         final int baseStart = offset(ctx.text, baseRange.begin);
         final List<MethodCallExpr> nested = branch.findAll(MethodCallExpr.class).stream()
                 .filter(c -> isValueGateCall(cu, c))
+                .filter(c -> !hasValueGateAncestorWithin(cu, branch, c))
                 .sorted(Comparator.comparing(
                         (final MethodCallExpr c) -> c.getRange()
                                 .orElseThrow(IllegalStateException::new).begin,

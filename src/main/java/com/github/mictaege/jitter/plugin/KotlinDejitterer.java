@@ -625,8 +625,20 @@ public final class KotlinDejitterer implements KotlinDejitter {
     }
 
     private boolean hasValueGateAncestor(final FileCtx ctx, final KtExpression expr) {
+        return hasValueGateAncestorWithin(ctx, null, expr);
+    }
+
+    /**
+     * Whether the expression has a value-gate call ancestor below the given boundary.
+     * With a null boundary the search runs to the file root; with a branch as boundary
+     * it stops there, so only the outermost nested gate calls of that branch are
+     * expanded directly (deeper ones are handled by the recursion in
+     * {@link #valueGateBranchText}).
+     */
+    private boolean hasValueGateAncestorWithin(final FileCtx ctx, final KtElement boundary,
+                                               final KtExpression expr) {
         var parent = expr.getParent();
-        while (parent != null) {
+        while (parent != null && parent != boundary) {
             if (parent instanceof KtCallExpression && isValueGateCall(ctx, (KtCallExpression) parent)) {
                 return true;
             }
@@ -712,6 +724,7 @@ public final class KotlinDejitterer implements KotlinDejitter {
         String out = baseText;
         final List<KtCallExpression> nested = findCallExpressions(branch).stream()
                 .filter(c -> isValueGateCall(ctx, c))
+                .filter(c -> !hasValueGateAncestorWithin(ctx, branch, c))
                 .sorted(Comparator.comparingInt(
                         (final KtCallExpression c) -> c.getTextRange().getStartOffset()).reversed())
                 .collect(Collectors.toList());

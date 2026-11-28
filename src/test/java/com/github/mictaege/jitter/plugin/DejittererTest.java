@@ -655,6 +655,43 @@ public class DejittererTest {
     }
 
     @Test
+    void nestedValueGatesInOrElseChainResolveRecursively() throws Exception {
+        write("com/example/Gated.java",
+                "package com.example;\n"
+                + "import com.github.mictaege.jitter.api.Gate;\n"
+                + "public class Gated {\n"
+                + "  public String state() {\n"
+                + "    return Gate.getOnlyIf(java.util.List.of(\"ATI\"), () -> \"ORDERED\",\n"
+                + "        () -> Gate.getOnlyIf(java.util.List.of(\"MPK\"), () -> \"STOPPED\",\n"
+                + "            () -> Gate.getOnlyIf(java.util.List.of(\"BMX\"), () -> \"CLOSED\",\n"
+                + "                () -> \"IN_TRANSMISSION\")));\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult nasa = dejitter("Nasa");
+        assertThat(read("com/example/Gated.java"), containsString("return \"IN_TRANSMISSION\";"));
+        assertThat(read("com/example/Gated.java"), not(containsString("getOnlyIf")));
+        assertThat(nasa.getErrors().isEmpty(), is(true));
+
+        write("com/example/Gated.java",
+                "package com.example;\n"
+                + "import com.github.mictaege.jitter.api.Gate;\n"
+                + "public class Gated {\n"
+                + "  public String state() {\n"
+                + "    return Gate.getOnlyIf(java.util.List.of(\"ATI\"), () -> \"ORDERED\",\n"
+                + "        () -> Gate.getOnlyIf(java.util.List.of(\"MPK\"), () -> \"STOPPED\",\n"
+                + "            () -> Gate.getOnlyIf(java.util.List.of(\"BMX\"), () -> \"CLOSED\",\n"
+                + "                () -> \"IN_TRANSMISSION\")));\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult mpk = dejitter("Mpk");
+        assertThat(read("com/example/Gated.java"), containsString("return \"STOPPED\";"));
+        assertThat(read("com/example/Gated.java"), not(containsString("getOnlyIf")));
+        assertThat(mpk.getErrors().isEmpty(), is(true));
+    }
+
+    @Test
     void valueGateConstructorReferenceUnwrapsToNew() throws Exception {
         write("com/example/Gated.java",
                 "package com.example;\n"

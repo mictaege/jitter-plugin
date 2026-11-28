@@ -645,6 +645,49 @@ public class KotlinDejittererTest {
     }
 
     @Test
+    void nestedValueGatesInOrElseChainResolveRecursively() throws Exception {
+        write("com/example/Gated.kt",
+                "package com.example\n"
+                + "\n"
+                + "import com.github.mictaege.jitter.api.Gate.getOnlyIf\n"
+                + "\n"
+                + "class Gated {\n"
+                + "  fun state(): String {\n"
+                + "    return getOnlyIf(listOf(\"ATI\"), then = { \"ORDERED\" }, orElse = {\n"
+                + "      getOnlyIf(listOf(\"MPK\"), then = { \"STOPPED\" }, orElse = {\n"
+                + "        getOnlyIf(listOf(\"BMX\"), then = { \"CLOSED\" }, orElse = { \"IN_TRANSMISSION\" })\n"
+                + "      })\n"
+                + "    })\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult nasa = dejitter("Nasa");
+        assertThat(read("com/example/Gated.kt"), containsString("return \"IN_TRANSMISSION\""));
+        assertThat(read("com/example/Gated.kt"), not(containsString("getOnlyIf")));
+        assertThat(nasa.getErrors().isEmpty(), is(true));
+
+        write("com/example/Gated.kt",
+                "package com.example\n"
+                + "\n"
+                + "import com.github.mictaege.jitter.api.Gate.getOnlyIf\n"
+                + "\n"
+                + "class Gated {\n"
+                + "  fun state(): String {\n"
+                + "    return getOnlyIf(listOf(\"ATI\"), then = { \"ORDERED\" }, orElse = {\n"
+                + "      getOnlyIf(listOf(\"MPK\"), then = { \"STOPPED\" }, orElse = {\n"
+                + "        getOnlyIf(listOf(\"BMX\"), then = { \"CLOSED\" }, orElse = { \"IN_TRANSMISSION\" })\n"
+                + "      })\n"
+                + "    })\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult mpk = dejitter("Mpk");
+        assertThat(read("com/example/Gated.kt"), containsString("return \"STOPPED\""));
+        assertThat(read("com/example/Gated.kt"), not(containsString("getOnlyIf")));
+        assertThat(mpk.getErrors().isEmpty(), is(true));
+    }
+
+    @Test
     void valueGateViaStaticImportUnwrapsForListedFlavour() throws Exception {
         write("com/example/Gated.kt",
                 "package com.example\n"
