@@ -11,12 +11,12 @@ plugins {
 }
 
 group = "io.github.mictaege"
-version = "2026.5"
+version = "2026.6"
 
 // the jitter-api version the plugin is built against: also the version the
 // functional test fixtures resolve, read from the generated test resource
 // (see generateTestResources) - no test pins a hand bumped version
-val jitterApiVersion = "2026.4"
+val jitterApiVersion = project.version.toString()
 
 gradlePlugin {
     website.set("https://github.com/mictaege/jitter-plugin")
