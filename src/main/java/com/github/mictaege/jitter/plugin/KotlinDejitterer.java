@@ -11,15 +11,21 @@ import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer;
 import org.jetbrains.kotlin.config.CompilerConfiguration;
 import org.jetbrains.kotlin.name.Name;
 import org.jetbrains.kotlin.psi.KtAnnotationEntry;
+import org.jetbrains.kotlin.psi.KtBinaryExpression;
+import org.jetbrains.kotlin.psi.KtBlockExpression;
 import org.jetbrains.kotlin.psi.KtCallElement;
+import org.jetbrains.kotlin.psi.KtCallExpression;
+import org.jetbrains.kotlin.psi.KtCallableReferenceExpression;
 import org.jetbrains.kotlin.psi.KtClassOrObject;
 import org.jetbrains.kotlin.psi.KtCollectionLiteralExpression;
 import org.jetbrains.kotlin.psi.KtDeclaration;
+import org.jetbrains.kotlin.psi.KtElement;
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression;
 import org.jetbrains.kotlin.psi.KtEnumEntry;
 import org.jetbrains.kotlin.psi.KtExpression;
 import org.jetbrains.kotlin.psi.KtFile;
 import org.jetbrains.kotlin.psi.KtImportDirective;
+import org.jetbrains.kotlin.psi.KtLambdaExpression;
 import org.jetbrains.kotlin.psi.KtNamedDeclaration;
 import org.jetbrains.kotlin.psi.KtNamedFunction;
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression;
@@ -29,6 +35,7 @@ import org.jetbrains.kotlin.psi.KtParameterList;
 import org.jetbrains.kotlin.psi.KtProperty;
 import org.jetbrains.kotlin.psi.KtPsiFactory;
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression;
+import org.jetbrains.kotlin.psi.KtTreeVisitorVoid;
 import org.jetbrains.kotlin.psi.KtValueArgument;
 import org.jetbrains.kotlin.psi.KtValueArgumentName;
 
@@ -39,11 +46,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -194,7 +203,7 @@ public final class KotlinDejitterer implements KotlinDejitter {
         if (ctx.replacement != null) {
             // a top level @Alter replaces the whole file, like in the Java
             // dejittering - the target's file becomes the template's variant
-            return pruneImports(ctx.replacement, ctx.replacementImports);
+            return pruneImports(ctx.replacement, ctx.replacementImports, result);
         }
         if (!declarations.isEmpty() && gatedTopLevel == declarations.size()) {
             // the bytecode stripping removes the classes of the flavour
@@ -203,7 +212,8 @@ public final class KotlinDejitterer implements KotlinDejitter {
             ctx.result.info("Remove file " + file.getFileName());
             return null;
         }
-        final String out = pruneImports(ctx.edits.apply(), ctx.imports);
+        applyValueGates(ctx, ktFile);
+        final String out = pruneImports(ctx.edits.apply(), ctx.imports, result);
         for (final KtDeclaration decl : declarations) {
             if (ctx.removed.contains(decl)) {
                 continue;
@@ -252,6 +262,9 @@ public final class KotlinDejitterer implements KotlinDejitter {
             if (onlyIfOf(ctx, decl) != null && !activeOnlyIf(ctx, decl)) {
                 removeDecl(decl, internalPrefix, ctx);
                 continue;
+            }
+            if (decl instanceof KtNamedFunction) {
+                applyGateBlocks(ctx, (KtNamedFunction) decl);
             }
             if (decl instanceof KtClassOrObject && !(decl instanceof KtEnumEntry)) {
                 final KtCallElement alter = activeAlter(ctx, decl);
@@ -531,6 +544,335 @@ public final class KotlinDejitterer implements KotlinDejitter {
                         annotation.getTextRange().getEndOffset());
             }
         }
+    }
+
+    /**
+     * Applies the {@code Gate.getOnlyIf(...)} value gates of a file to the dejittered
+     * source: the whole call expression is replaced by the selected branch's source - the
+     * block branch when the active flavour is listed, the orElse branch otherwise - so no
+     * {@code getOnlyIf} call survives in the dejittered source. Nested gates inside a
+     * branch are expanded recursively into the replacement text (only the outermost call
+     * gets an edit, so spans never overlap).
+     */
+    private void applyValueGates(final FileCtx ctx, final KtFile file) {
+        if (activeFlavour.isEmpty()) {
+            return;
+        }
+        for (final KtCallExpression call : findCallExpressions(file)) {
+            if (!isValueGateCall(ctx, call) || hasValueGateAncestor(ctx, call)) {
+                continue;
+            }
+            final List<String> flavours = gateFlavours(ctx, call);
+            if (flavours == null) {
+                continue;
+            }
+            final boolean listed = flavours.stream().anyMatch(this::active);
+            final KtExpression branch = valueGateBranch(call, listed);
+            if (branch == null) {
+                continue;
+            }
+            final KtExpression target = qualifiedTarget(call);
+            ctx.edits.replace(target.getTextRange().getStartOffset(),
+                    target.getTextRange().getEndOffset(), valueGateBranchText(ctx, branch));
+            ctx.result.info("Resolve value gate to the " + (listed ? "block" : "orElse")
+                    + " branch");
+        }
+    }
+
+    /**
+     * All call expressions below the given PSI element, in tree order.
+     */
+    private static List<KtCallExpression> findCallExpressions(final KtElement root) {
+        final List<KtCallExpression> out = new ArrayList<>();
+        root.accept(new KtTreeVisitorVoid() {
+            @Override
+            public void visitCallExpression(final KtCallExpression callExpression) {
+                out.add(callExpression);
+                super.visitCallExpression(callExpression);
+            }
+        });
+        return out;
+    }
+
+    /**
+     * The expression whose text a value-gate call resolves to: the whole
+     * {@code Gate.getOnlyIf(...)} dot-qualified expression, not just the call
+     * selector (whose range excludes the {@code Gate.} receiver).
+     */
+    private static KtExpression qualifiedTarget(final KtCallExpression call) {
+        if (call.getParent() instanceof KtDotQualifiedExpression
+                && ((KtDotQualifiedExpression) call.getParent()).getSelectorExpression() == call) {
+            return (KtDotQualifiedExpression) call.getParent();
+        }
+        return call;
+    }
+
+    /**
+     * Whether the call is a {@code Gate.getOnlyIf(...)} value-gate call: either
+     * dot-qualified on a {@code Gate} receiver or - via a static import of
+     * {@code Gate.getOnlyIf} - called unqualified.
+     */
+    private boolean isValueGateCall(final FileCtx ctx, final KtCallExpression call) {
+        if (!"getOnlyIf".equals(call.getCalleeExpression().getText())) {
+            return false;
+        }
+        final KtExpression parent = call.getParent() instanceof KtDotQualifiedExpression
+                ? ((KtDotQualifiedExpression) call.getParent()).getReceiverExpression() : null;
+        if (parent != null) {
+            return parent.getText().endsWith("Gate");
+        }
+        return isStaticGateImport(ctx, "getOnlyIf");
+    }
+
+    private boolean hasValueGateAncestor(final FileCtx ctx, final KtExpression expr) {
+        return hasValueGateAncestorWithin(ctx, null, expr);
+    }
+
+    /**
+     * Whether the expression has a value-gate call ancestor below the given boundary.
+     * With a null boundary the search runs to the file root; with a branch as boundary
+     * it stops there, so only the outermost nested gate calls of that branch are
+     * expanded directly (deeper ones are handled by the recursion in
+     * {@link #valueGateBranchText}).
+     */
+    private boolean hasValueGateAncestorWithin(final FileCtx ctx, final KtElement boundary,
+                                               final KtExpression expr) {
+        var parent = expr.getParent();
+        while (parent != null && parent != boundary) {
+            if (parent instanceof KtCallExpression && isValueGateCall(ctx, (KtCallExpression) parent)) {
+                return true;
+            }
+            parent = parent.getParent();
+        }
+        return false;
+    }
+
+    /**
+     * Whether the file statically imports the given member of
+     * {@code com.github.mictaege.jitter.api.Gate} (e.g.
+     * {@code import com.github.mictaege.jitter.api.Gate.getOnlyIf}), so an
+     * unqualified call of that name is a gate call.
+     */
+    private boolean isStaticGateImport(final FileCtx ctx, final String name) {
+        final String imported = JITTER_API_IMPORT + "Gate." + name;
+        for (final String imp : ctx.imports) {
+            if (imp.equals(imported)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The selected branch expression of a value-gate call: the block argument (second
+     * value argument) when listed, else the orElse (trailing lambda or third value
+     * argument), with a {@code Supplier { ... }} SAM constructor unwrapped to its lambda.
+     */
+    private KtExpression valueGateBranch(final KtCallExpression call, final boolean listed) {
+        final List<KtValueArgument> args = call.getValueArguments();
+        KtExpression branch = null;
+        if (listed) {
+            if (args.size() >= 2) {
+                branch = args.get(1).getArgumentExpression();
+            }
+        } else if (!call.getLambdaArguments().isEmpty()) {
+            branch = call.getLambdaArguments().get(0).getArgumentExpression();
+        } else if (args.size() >= 3) {
+            branch = args.get(2).getArgumentExpression();
+        }
+        if (branch instanceof KtCallExpression
+                && "Supplier".equals(((KtCallExpression) branch).getCalleeExpression().getText())) {
+            final KtCallExpression sam = (KtCallExpression) branch;
+            if (!sam.getLambdaArguments().isEmpty()) {
+                return sam.getLambdaArguments().get(0).getArgumentExpression();
+            }
+            if (!sam.getValueArguments().isEmpty()) {
+                return sam.getValueArguments().get(0).getArgumentExpression();
+            }
+        }
+        return branch;
+    }
+
+    /**
+     * The source text a value gate resolves to: the selected branch's lambda body (a
+     * single-statement block's expression), a callable constructor reference
+     * {@code ::EsaPolicy} as {@code EsaPolicy()}, or the branch expression's text - with
+     * nested value gates expanded recursively (last first, so text offsets stay valid).
+     */
+    private String valueGateBranchText(final FileCtx ctx, final KtExpression branch) {
+        if (branch instanceof KtCallableReferenceExpression && branch.getText().startsWith("::")) {
+            return branch.getText().substring(2) + "()";
+        }
+        final int baseStart;
+        final String baseText;
+        if (branch instanceof KtLambdaExpression
+                && ((KtLambdaExpression) branch).getBodyExpression() instanceof KtBlockExpression) {
+            final KtBlockExpression body =
+                    (KtBlockExpression) ((KtLambdaExpression) branch).getBodyExpression();
+            if (body.getStatements().size() == 1) {
+                baseStart = body.getStatements().get(0).getTextRange().getStartOffset();
+                baseText = body.getStatements().get(0).getText();
+            } else {
+                baseStart = body.getTextRange().getStartOffset();
+                baseText = body.getStatements().stream()
+                        .map(KtExpression::getText).collect(Collectors.joining("\n"));
+            }
+        } else {
+            baseStart = branch.getTextRange().getStartOffset();
+            baseText = branch.getText();
+        }
+        String out = baseText;
+        final List<KtCallExpression> nested = findCallExpressions(branch).stream()
+                .filter(c -> isValueGateCall(ctx, c))
+                .filter(c -> !hasValueGateAncestorWithin(ctx, branch, c))
+                .sorted(Comparator.comparingInt(
+                        (final KtCallExpression c) -> c.getTextRange().getStartOffset()).reversed())
+                .collect(Collectors.toList());
+        for (final KtCallExpression call : nested) {
+            final List<String> flavours = gateFlavours(ctx, call);
+            if (flavours == null) {
+                continue;
+            }
+            final boolean listed = flavours.stream().anyMatch(this::active);
+            final KtExpression inner = valueGateBranch(call, listed);
+            if (inner == null) {
+                continue;
+            }
+            final String replacement = valueGateBranchText(ctx, inner);
+            final KtExpression target = qualifiedTarget(call);
+            final int start = target.getTextRange().getStartOffset() - baseStart;
+            final int end = target.getTextRange().getEndOffset() - baseStart;
+            out = out.substring(0, start) + replacement + out.substring(end);
+        }
+        return out;
+    }
+
+    /**
+     * Applies the {@code Gate.onlyIf(...)} block gates of a function to the
+     * dejittered source - the source mirror of the bytecode stripping: a gate
+     * whose flavour list does not include the active flavour is removed as a
+     * whole (including the trailing newline so no empty line remains), a gate
+     * that includes it is unwrapped to its lambda body, so the dejittered
+     * source is the plain source of the active flavour.
+     */
+    private void applyGateBlocks(final FileCtx ctx, final KtNamedFunction fn) {
+        if (activeFlavour.isEmpty() || !(fn.getBodyExpression() instanceof KtBlockExpression)) {
+            return;
+        }
+        for (final KtExpression st : ((KtBlockExpression) fn.getBodyExpression()).getStatements()) {
+            final KtCallExpression call = gateCall(ctx, st);
+            if (call == null) {
+                continue;
+            }
+            final List<String> flavours = gateFlavours(ctx, call);
+            if (flavours == null) {
+                continue;
+            }
+            final int start = st.getTextRange().getStartOffset();
+            final int stmtEnd = st.getTextRange().getEndOffset();
+            if (flavours.stream().noneMatch(this::active)) {
+                // remove the whole line, including the trailing newline
+                int end = stmtEnd;
+                while (end < ctx.text.length()
+                        && (ctx.text.charAt(end) == ' ' || ctx.text.charAt(end) == '\t')) {
+                    end++;
+                }
+                if (end < ctx.text.length() && ctx.text.charAt(end) == '\r') {
+                    end++;
+                }
+                if (end < ctx.text.length() && ctx.text.charAt(end) == '\n') {
+                    end++;
+                }
+                ctx.edits.remove(start, end);
+                ctx.result.info("Remove gate block in " + fn.getName());
+            } else {
+                final String body = lambdaBodyText(call);
+                if (body != null) {
+                    ctx.edits.replace(start, stmtEnd, body);
+                    ctx.result.info("Unwrap gate block in " + fn.getName());
+                }
+            }
+        }
+    }
+
+    /**
+     * The {@code Gate.onlyIf(...)} call of a statement, or null when the
+     * statement is no gate call: either dot-qualified on a {@code Gate}
+     * receiver or - via a static import of {@code Gate.onlyIf} - called
+     * unqualified.
+     */
+    private KtCallExpression gateCall(final FileCtx ctx, final KtExpression st) {
+        KtCallExpression call = null;
+        KtExpression receiver = null;
+        if (st instanceof KtCallExpression) {
+            call = (KtCallExpression) st;
+        } else if (st instanceof KtDotQualifiedExpression) {
+            final KtDotQualifiedExpression dqe = (KtDotQualifiedExpression) st;
+            if (dqe.getSelectorExpression() instanceof KtCallExpression) {
+                call = (KtCallExpression) dqe.getSelectorExpression();
+                receiver = dqe.getReceiverExpression();
+            }
+        } else if (st instanceof KtBinaryExpression) {
+            final KtExpression right = ((KtBinaryExpression) st).getRight();
+            if (right instanceof KtDotQualifiedExpression) {
+                final KtDotQualifiedExpression dqe = (KtDotQualifiedExpression) right;
+                if (dqe.getSelectorExpression() instanceof KtCallExpression) {
+                    call = (KtCallExpression) dqe.getSelectorExpression();
+                    receiver = dqe.getReceiverExpression();
+                }
+            }
+        }
+        if (call == null || !"onlyIf".equals(call.getCalleeExpression().getText())) {
+            return null;
+        }
+        if (receiver != null) {
+            return receiver.getText().endsWith("Gate") ? call : null;
+        }
+        return isStaticGateImport(ctx, "onlyIf") ? call : null;
+    }
+
+    /**
+     * The flavour list of a {@code Gate.onlyIf(listOf(...), ...)} call,
+     * or null when the first argument is no list literal call.
+     */
+    private List<String> gateFlavours(final FileCtx ctx, final KtCallExpression call) {
+        if (call.getValueArguments().isEmpty()) {
+            return null;
+        }
+        final KtExpression first = call.getValueArguments().get(0).getArgumentExpression();
+        if (!(first instanceof KtCallExpression)) {
+            return null;
+        }
+        final List<String> out = new ArrayList<>();
+        for (final KtValueArgument arg : ((KtCallExpression) first).getValueArguments()) {
+            collectValues(ctx, arg.getArgumentExpression(), out);
+        }
+        return out;
+    }
+
+    /**
+     * The text of the lambda body of an active gate call (the trailing
+     * lambda argument), or null when there is none.
+     */
+    private String lambdaBodyText(final KtCallExpression call) {
+        KtLambdaExpression lambda = null;
+        if (!call.getLambdaArguments().isEmpty()) {
+            final KtExpression arg = call.getLambdaArguments().get(0).getArgumentExpression();
+            if (arg instanceof KtLambdaExpression) {
+                lambda = (KtLambdaExpression) arg;
+            }
+        } else if (!call.getValueArguments().isEmpty()) {
+            final KtExpression last = call.getValueArguments()
+                    .get(call.getValueArguments().size() - 1).getArgumentExpression();
+            if (last instanceof KtLambdaExpression) {
+                lambda = (KtLambdaExpression) last;
+            }
+        }
+        if (lambda == null || !(lambda.getBodyExpression() instanceof KtBlockExpression)) {
+            return null;
+        }
+        return ((KtBlockExpression) lambda.getBodyExpression()).getStatements().stream()
+                .map(KtExpression::getText).collect(Collectors.joining("\n"));
     }
 
     private boolean activeOnlyIf(final FileCtx ctx, final KtDeclaration decl) {
@@ -874,21 +1216,28 @@ public final class KotlinDejitterer implements KotlinDejitter {
     // ----------------------------------------------------------------- output
 
     /**
-     * The jitter imports leave the variant together with their
-     * annotations: an import is dropped when the annotation it names no
-     * longer occurs.
+     * Drops imports that are no longer needed in the dejittered variant:
+     * jitter API imports whose annotation no longer occurs, and any import
+     * whose class was removed in the active flavour (as recorded in the
+     * removal manifest) or whose simple name no longer appears in the
+     * remaining file body.
      */
-    private String pruneImports(final String text, final List<String> imports) {
+    private String pruneImports(final String text, final List<String> imports,
+                                final StripResult result) {
         String out = text;
+        final Set<String> removedClasses = result.getRemovedClasses();
         for (final String imp : imports) {
-            if (!imp.startsWith(JITTER_API_IMPORT) || !out.contains("import " + imp)) {
+            if (!out.contains("import " + imp)) {
                 continue;
             }
-            final String simple = imp.substring(JITTER_API_IMPORT.length());
+            final String simple = imp.substring(imp.lastIndexOf('.') + 1);
+            final String internalName = imp.replace('.', '/');
+            final boolean removed = removedClasses.contains(internalName);
+            final String bodyWithoutImport = out.replace("import " + imp, "");
             final boolean used = Pattern
                     .compile("(?<![A-Za-z0-9_.])" + Pattern.quote(simple) + "(?![A-Za-z0-9_])")
-                    .matcher(out.replace("import " + imp, "")).find();
-            if (!used) {
+                    .matcher(bodyWithoutImport).find();
+            if (!used || removed) {
                 out = out.replaceFirst("(?m)^import " + Pattern.quote(imp) + "\\n", "");
             }
         }

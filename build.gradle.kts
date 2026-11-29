@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "io.github.mictaege"
-version = "2026.4"
+version = "2026.5"
 
 // the jitter-api version the plugin is built against: also the version the
 // functional test fixtures resolve, read from the generated test resource
@@ -115,6 +115,30 @@ tasks.javadoc {
 
 publishing {
     publications {
+        withType<MavenPublication>().configureEach {
+            pom {
+                name.set("jitter-plugin")
+                description.set("The jitter-plugin is a Gradle plugin to build and distribute different flavours of an application from a single source base.")
+                url.set("https://github.com/mictaege/jitter-plugin")
+                licenses {
+                    license {
+                        name.set("The Apache License, Version 2.0")
+                        url.set("http://www.apache.org/licenses/LICENSE-2.0.txt")
+                    }
+                }
+                developers {
+                    developer {
+                        id.set("mictaege")
+                        name.set("Michael Taege")
+                        email.set("mictaege@gmail.com")
+                    }
+                }
+                scm {
+                    connection.set("scm:git:git://github.com/mictaege/jitter-plugin.git")
+                    url.set("https://github.com/mictaege/jitter-plugin")
+                }
+            }
+        }
         create<MavenPublication>("mavenJava") {
             from(components["java"])
             versionMapping {

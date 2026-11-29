@@ -7,6 +7,7 @@ import com.github.javaparser.Range;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Modifier;
+import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
@@ -20,8 +21,12 @@ import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.AnnotationExpr;
 import com.github.javaparser.ast.expr.ArrayInitializerExpr;
+import com.github.javaparser.ast.expr.AssignExpr;
+import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.MethodReferenceExpr;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.FieldAccessExpr;
+import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MemberValuePair;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.NormalAnnotationExpr;
@@ -29,6 +34,10 @@ import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.github.javaparser.ast.nodeTypes.NodeWithAnnotations;
 import com.github.javaparser.ast.nodeTypes.NodeWithJavadoc;
+import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.ExpressionStmt;
+import com.github.javaparser.ast.stmt.ReturnStmt;
+import com.github.javaparser.ast.stmt.Statement;
 
 import java.io.File;
 import java.io.IOException;
@@ -409,6 +418,7 @@ public final class Dejitterer implements AutoCloseable {
                     ctx.removeElement(field);
                 } else {
                     applyAlterConstValues(cu, field, ctx);
+                    applyValueGates(cu, field, ctx);
                     cleanJitterAnnotations(field, ctx);
                 }
             } else if (member instanceof MethodDeclaration) {
@@ -420,6 +430,8 @@ public final class Dejitterer implements AutoCloseable {
                     ctx.removeElement(method);
                 } else {
                     cleanJitterAnnotations(method, ctx);
+                    applyGateBlocks(cu, method, ctx);
+                    applyValueGates(cu, method, ctx);
                 }
             } else if (member instanceof ConstructorDeclaration) {
                 final ConstructorDeclaration constructor = (ConstructorDeclaration) member;
@@ -427,6 +439,7 @@ public final class Dejitterer implements AutoCloseable {
                     ctx.removeElement(constructor);
                 } else {
                     cleanJitterAnnotations(constructor, ctx);
+                    applyValueGates(cu, constructor, ctx);
                 }
             } else if (member instanceof TypeDeclaration) {
                 final TypeDeclaration<?> nested = (TypeDeclaration<?>) member;
@@ -443,6 +456,225 @@ public final class Dejitterer implements AutoCloseable {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------- block gates
+
+    /**
+     * Applies the {@code Gate.onlyIf(...)} block gates of a method to the
+     * dejittered source - the source mirror of the bytecode stripping: a
+     * gate whose flavour list does not include the active flavour is removed
+     * as a whole, a gate that includes it is unwrapped to its block body, so
+     * the dejittered source is the plain source of the active flavour.
+     */
+    private void applyGateBlocks(final CompilationUnit cu, final MethodDeclaration method,
+                                 final FileCtx ctx) {
+        if (activeFlavour.isEmpty() || method.getBody().isEmpty()) {
+            return;
+        }
+        for (final Statement st : new ArrayList<>(method.getBody().get().getStatements())) {
+            final MethodCallExpr call = gateCall(cu, st);
+            if (call == null) {
+                continue;
+            }
+            final List<String> flavours = gateFlavours(cu, call);
+            if (flavours == null) {
+                continue;
+            }
+            final Range range = st.getRange().orElseThrow(IllegalStateException::new);
+            if (flavours.stream().noneMatch(this::active)) {
+                ctx.removeRange(range);
+                result.info("Remove gate block in " + method.getDeclarationAsString(false, false, false));
+            } else if (call.getArguments().size() == 2
+                    && call.getArgument(1) instanceof LambdaExpr) {
+                final Statement body = ((LambdaExpr) call.getArgument(1)).getBody();
+                final String replacement = body instanceof BlockStmt
+                        ? ((BlockStmt) body).getStatements().stream()
+                                .map(Statement::toString).collect(Collectors.joining("\n"))
+                        : body.toString();
+                ctx.replace(range, replacement);
+                result.info("Unwrap gate block in " + method.getDeclarationAsString(false, false, false));
+            }
+        }
+    }
+
+    /**
+     * Applies the {@code Gate.getOnlyIf(...)} value gates of a scope to the dejittered
+     * source: the whole call expression is replaced by the selected branch's source - the
+     * block branch when the active flavour is listed, the orElse branch otherwise - so no
+     * {@code getOnlyIf} call survives in the dejittered source.
+     */
+    private void applyValueGates(final CompilationUnit cu, final Node scope, final FileCtx ctx) {
+        if (activeFlavour.isEmpty()) {
+            return;
+        }
+        for (final MethodCallExpr call : scope.findAll(MethodCallExpr.class)) {
+            if (!isValueGateCall(cu, call) || hasValueGateAncestor(cu, call)) {
+                continue;
+            }
+            final List<String> flavours = gateFlavours(cu, call);
+            if (flavours == null || call.getArguments().size() < 3) {
+                continue;
+            }
+            final boolean listed = flavours.stream().anyMatch(this::active);
+            final Expression branch = call.getArgument(listed ? 1 : 2);
+            final Range range = call.getRange().orElseThrow(IllegalStateException::new);
+            ctx.replace(range, valueGateBranchText(cu, ctx, branch));
+            result.info("Resolve value gate to the " + (listed ? "block" : "orElse") + " branch");
+        }
+    }
+
+    /**
+     * Whether the call is a {@code Gate.getOnlyIf(...)} value-gate call: either
+     * scoped on a {@code Gate} receiver or - via a static import of
+     * {@code Gate.getOnlyIf} - called unqualified.
+     */
+    private boolean isValueGateCall(final CompilationUnit cu, final MethodCallExpr call) {
+        if (!"getOnlyIf".equals(call.getNameAsString())) {
+            return false;
+        }
+        final String scope = call.getScope().map(Object::toString).orElse("");
+        if (!scope.isEmpty()) {
+            return scope.equals("Gate") || scope.endsWith(".Gate");
+        }
+        return isStaticGateImport(cu, "getOnlyIf");
+    }
+
+    private boolean hasValueGateAncestor(final CompilationUnit cu, final Node node) {
+        return hasValueGateAncestorWithin(cu, null, node);
+    }
+
+    /**
+     * Whether the node has a value-gate call ancestor below the given boundary. With a
+     * null boundary the search runs to the compilation-unit root; with a branch as
+     * boundary it stops there, so only the outermost nested gate calls of that branch
+     * are expanded directly (deeper ones are handled by the recursion in
+     * {@link #valueGateBranchText}).
+     */
+    private boolean hasValueGateAncestorWithin(final CompilationUnit cu, final Node boundary,
+                                               final Node node) {
+        Node parent = node.getParentNode().orElse(null);
+        while (parent != null && parent != boundary) {
+            if (parent instanceof MethodCallExpr && isValueGateCall(cu, (MethodCallExpr) parent)) {
+                return true;
+            }
+            parent = parent.getParentNode().orElse(null);
+        }
+        return false;
+    }
+
+    /**
+     * Whether the compilation unit statically imports the given member of
+     * {@code com.github.mictaege.jitter.api.Gate} (e.g.
+     * {@code import static com.github.mictaege.jitter.api.Gate.getOnlyIf;}), so
+     * an unqualified call of that name is a gate call.
+     */
+    private boolean isStaticGateImport(final CompilationUnit cu, final String name) {
+        final String imported = "com.github.mictaege.jitter.api.Gate." + name;
+        for (final ImportDeclaration imp : cu.getImports()) {
+            if (imp.isStatic() && imp.getNameAsString().equals(imported)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The source text a value gate resolves to: the selected branch's body - an expression
+     * lambda's expression, a single-return block's expression, a constructor method
+     * reference {@code X::new} as {@code new X()} - with nested value gates expanded
+     * recursively (innermost first, so the text offsets stay valid).
+     */
+    private String valueGateBranchText(final CompilationUnit cu, final FileCtx ctx,
+                                       final Expression branch) {
+        if (branch instanceof MethodReferenceExpr
+                && "new".equals(((MethodReferenceExpr) branch).getIdentifier())) {
+            final Expression refScope = ((MethodReferenceExpr) branch).getScope();
+            return "new " + (refScope == null ? "" : refScope.toString()) + "()";
+        }
+        final Range baseRange;
+        if (branch instanceof LambdaExpr) {
+            final Statement body = ((LambdaExpr) branch).getBody();
+            if (body instanceof ExpressionStmt) {
+                baseRange = ((ExpressionStmt) body).getExpression().getRange()
+                        .orElseThrow(IllegalStateException::new);
+            } else if (body instanceof BlockStmt && ((BlockStmt) body).getStatements().size() == 1
+                    && ((BlockStmt) body).getStatements().get(0) instanceof ReturnStmt) {
+                baseRange = ((ReturnStmt) ((BlockStmt) body).getStatements().get(0)).getExpression()
+                        .orElseThrow(IllegalStateException::new)
+                        .getRange().orElseThrow(IllegalStateException::new);
+            } else {
+                baseRange = body.getRange().orElseThrow(IllegalStateException::new);
+            }
+        } else {
+            baseRange = branch.getRange().orElseThrow(IllegalStateException::new);
+        }
+        String out = ctx.text(baseRange);
+        final int baseStart = offset(ctx.text, baseRange.begin);
+        final List<MethodCallExpr> nested = branch.findAll(MethodCallExpr.class).stream()
+                .filter(c -> isValueGateCall(cu, c))
+                .filter(c -> !hasValueGateAncestorWithin(cu, branch, c))
+                .sorted(Comparator.comparing(
+                        (final MethodCallExpr c) -> c.getRange()
+                                .orElseThrow(IllegalStateException::new).begin,
+                        Comparator.reverseOrder()))
+                .collect(Collectors.toList());
+        for (final MethodCallExpr call : nested) {
+            final List<String> flavours = gateFlavours(cu, call);
+            if (flavours == null || call.getArguments().size() < 3) {
+                continue;
+            }
+            final boolean listed = flavours.stream().anyMatch(this::active);
+            final String replacement = valueGateBranchText(cu, ctx,
+                    call.getArgument(listed ? 1 : 2));
+            final Range r = call.getRange().orElseThrow(IllegalStateException::new);
+            final int start = offset(ctx.text, r.begin) - baseStart;
+            final int end = offset(ctx.text, r.end) + 1 - baseStart;
+            out = out.substring(0, start) + replacement + out.substring(end);
+        }
+        return out;
+    }
+
+    /**
+     * The {@code Gate.onlyIf(...)} call of a statement, or null when the
+     * statement is no gate call: either scoped on a {@code Gate} receiver or -
+     * via a static import of {@code Gate.onlyIf} - called unqualified.
+     */
+    private MethodCallExpr gateCall(final CompilationUnit cu, final Statement st) {
+        if (!(st instanceof ExpressionStmt)) {
+            return null;
+        }
+        Expression expr = ((ExpressionStmt) st).getExpression();
+        if (expr instanceof AssignExpr) {
+            expr = ((AssignExpr) expr).getValue();
+        }
+        if (!(expr instanceof MethodCallExpr)) {
+            return null;
+        }
+        final MethodCallExpr call = (MethodCallExpr) expr;
+        if (!"onlyIf".equals(call.getNameAsString())) {
+            return null;
+        }
+        final String scope = call.getScope().map(Object::toString).orElse("");
+        if (!scope.isEmpty()) {
+            return scope.equals("Gate") || scope.endsWith(".Gate") ? call : null;
+        }
+        return isStaticGateImport(cu, "onlyIf") ? call : null;
+    }
+
+    /**
+     * The flavour list of a {@code Gate.onlyIf(List.of(...), ...)} call,
+     * or null when the first argument is no list literal call.
+     */
+    private List<String> gateFlavours(final CompilationUnit cu, final MethodCallExpr call) {
+        if (call.getArguments().isEmpty() || !(call.getArgument(0) instanceof MethodCallExpr)) {
+            return null;
+        }
+        final List<String> out = new ArrayList<>();
+        for (final Expression arg : ((MethodCallExpr) call.getArgument(0)).getArguments()) {
+            collectFlavours(cu, arg, out);
+        }
+        return out;
     }
 
     // ---------------------------------------------------------------- fork
