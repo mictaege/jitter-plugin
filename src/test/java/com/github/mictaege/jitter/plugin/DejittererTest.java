@@ -692,6 +692,49 @@ public class DejittererTest {
     }
 
     @Test
+    void valueGateAsEnumConstantArgumentIsResolved() throws Exception {
+        write("com/example/Gated.java",
+                "package com.example;\n"
+                + "import com.github.mictaege.jitter.api.Gate;\n"
+                + "public class Gated {\n"
+                + "  public enum GatedEnum {\n"
+                + "    REGION(Gate.getOnlyIf(java.util.List.of(\"ESA\"), () -> \"EU\", () -> \"NONE-EU\"));\n"
+                + "    private final String region;\n"
+                + "    GatedEnum(String region) { this.region = region; }\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult result = dejitter("Esa");
+
+        final String text = read("com/example/Gated.java");
+        assertThat(text, containsString("REGION(\"EU\")"));
+        assertThat(text, not(containsString("getOnlyIf")));
+        assertThat(result.getErrors().isEmpty(), is(true));
+    }
+
+    @Test
+    void blockGateInsideLoopBodyIsResolved() throws Exception {
+        write("com/example/Gated.java",
+                "package com.example;\n"
+                + "import com.github.mictaege.jitter.api.Gate;\n"
+                + "public class Gated {\n"
+                + "  public void run() {\n"
+                + "    for (int i = 0; i < 2; i++) {\n"
+                + "      Gate.onlyIf(java.util.List.of(\"NASA\"), () -> System.out.println(i));\n"
+                + "    }\n"
+                + "    Gate.onlyIf(java.util.List.of(\"ESA\"), () -> System.out.println(\"EU\"));\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult result = dejitter("Esa");
+
+        final String text = read("com/example/Gated.java");
+        assertThat(text, not(containsString("onlyIf")));
+        assertThat(text, containsString("System.out.println(\"EU\")"));
+        assertThat(result.getErrors().isEmpty(), is(true));
+    }
+
+    @Test
     void valueGateConstructorReferenceUnwrapsToNew() throws Exception {
         write("com/example/Gated.java",
                 "package com.example;\n"
