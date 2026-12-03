@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "io.github.mictaege"
-version = "2026.6"
+version = "2026.7"
 
 // the jitter-api version the plugin is built against: also the version the
 // functional test fixtures resolve, read from the generated test resource
