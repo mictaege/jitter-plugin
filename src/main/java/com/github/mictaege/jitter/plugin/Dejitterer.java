@@ -439,6 +439,7 @@ public final class Dejitterer implements AutoCloseable {
                     ctx.removeElement(constructor);
                 } else {
                     cleanJitterAnnotations(constructor, ctx);
+                    applyGateBlocks(cu, constructor, ctx);
                     applyValueGates(cu, constructor, ctx);
                 }
             } else if (member instanceof TypeDeclaration) {
@@ -453,6 +454,7 @@ public final class Dejitterer implements AutoCloseable {
                     ctx.removeEnumEntry(entry);
                 } else {
                     cleanJitterAnnotations(entry, ctx);
+                    applyValueGates(cu, entry, ctx);
                 }
             }
         }
@@ -472,28 +474,47 @@ public final class Dejitterer implements AutoCloseable {
         if (activeFlavour.isEmpty() || method.getBody().isEmpty()) {
             return;
         }
-        for (final Statement st : new ArrayList<>(method.getBody().get().getStatements())) {
-            final MethodCallExpr call = gateCall(cu, st);
-            if (call == null) {
-                continue;
-            }
-            final List<String> flavours = gateFlavours(cu, call);
-            if (flavours == null) {
-                continue;
-            }
-            final Range range = st.getRange().orElseThrow(IllegalStateException::new);
-            if (flavours.stream().noneMatch(this::active)) {
-                ctx.removeRange(range);
-                result.info("Remove gate block in " + method.getDeclarationAsString(false, false, false));
-            } else if (call.getArguments().size() == 2
-                    && call.getArgument(1) instanceof LambdaExpr) {
-                final Statement body = ((LambdaExpr) call.getArgument(1)).getBody();
-                final String replacement = body instanceof BlockStmt
-                        ? ((BlockStmt) body).getStatements().stream()
-                                .map(Statement::toString).collect(Collectors.joining("\n"))
-                        : body.toString();
-                ctx.replace(range, replacement);
-                result.info("Unwrap gate block in " + method.getDeclarationAsString(false, false, false));
+        applyGateBlocks(cu, method.getBody().get(), ctx, method.getDeclarationAsString(false, false, false));
+    }
+
+    private void applyGateBlocks(final CompilationUnit cu, final ConstructorDeclaration constructor,
+                                 final FileCtx ctx) {
+        if (activeFlavour.isEmpty()) {
+            return;
+        }
+        applyGateBlocks(cu, constructor.getBody(), ctx, constructor.getDeclarationAsString(false, false, false));
+    }
+
+    /**
+     * Applies the block gates of every block of the given body - gate blocks may sit
+     * in nested blocks (loops, if/else bodies), not only at the top level.
+     */
+    private void applyGateBlocks(final CompilationUnit cu, final BlockStmt body,
+                                 final FileCtx ctx, final String ownerDesc) {
+        for (final BlockStmt block : body.findAll(BlockStmt.class)) {
+            for (final Statement st : new ArrayList<>(block.getStatements())) {
+                final MethodCallExpr call = gateCall(cu, st);
+                if (call == null) {
+                    continue;
+                }
+                final List<String> flavours = gateFlavours(cu, call);
+                if (flavours == null) {
+                    continue;
+                }
+                final Range range = st.getRange().orElseThrow(IllegalStateException::new);
+                if (flavours.stream().noneMatch(this::active)) {
+                    ctx.removeRange(range);
+                    result.info("Remove gate block in " + ownerDesc);
+                } else if (call.getArguments().size() == 2
+                        && call.getArgument(1) instanceof LambdaExpr) {
+                    final Statement lambdaBody = ((LambdaExpr) call.getArgument(1)).getBody();
+                    final String replacement = lambdaBody instanceof BlockStmt
+                            ? ((BlockStmt) lambdaBody).getStatements().stream()
+                                    .map(Statement::toString).collect(Collectors.joining("\n"))
+                            : lambdaBody.toString();
+                    ctx.replace(range, replacement);
+                    result.info("Unwrap gate block in " + ownerDesc);
+                }
             }
         }
     }

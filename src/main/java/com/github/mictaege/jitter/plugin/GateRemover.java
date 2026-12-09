@@ -284,45 +284,73 @@ final class GateRemover {
     }
 
     /**
-     * The start of the {@code List.of(...)} argument instructions. The outer
-     * bound is the previous invoke instruction, but the segment may also hold
-     * the lambda capture setup (NEW/DUP/INVOKESPECIAL/ASTORE of the captured
-     * ref), which must survive: within the segment, the arguments start after
-     * the last ASTORE (the varargs array temp Kotlin stores before the call),
-     * else at the ANEWARRAY, else at the first LDC.
+     * The start of the {@code List.of(...)} argument instructions, computed from the
+     * call's descriptor: exactly {@code argCount} value-producing instructions precede
+     * the call. A varargs array build is recognized by its trailing AASTORE and traced
+     * back to its ANEWARRAY; a Kotlin array temp stored to a local starts after the
+     * ASTORE. Anything else while arguments are still outstanding aborts the scan
+     * (returns null), so surrounding expression code — e.g. the name/ordinal arguments
+     * of an enum constant whose constructor argument is a gate — is never removed.
      */
     private static AbstractInsnNode findArgsStart(final AbstractInsnNode listOf,
                                                   final AbstractInsnNode methodFirst) {
-        AbstractInsnNode boundary = null;
-        for (AbstractInsnNode n = listOf.getPrevious(); n != null; n = n.getPrevious()) {
-            final int op = n.getOpcode();
-            if (op == Opcodes.INVOKESTATIC || op == Opcodes.INVOKEVIRTUAL
-                    || op == Opcodes.INVOKESPECIAL || op == Opcodes.INVOKEINTERFACE
-                    || op == Opcodes.INVOKEDYNAMIC) {
-                boundary = n;
-                break;
-            }
-        }
-        final AbstractInsnNode segmentStart = boundary != null ? boundary.getNext() : methodFirst;
-        if (segmentStart == null) {
+        if (!(listOf instanceof MethodInsnNode)) {
             return null;
         }
-        AbstractInsnNode lastAstore = null;
-        AbstractInsnNode anewarray = null;
-        AbstractInsnNode firstLdc = null;
-        for (AbstractInsnNode n = segmentStart; n != null && n != listOf; n = n.getNext()) {
-            if (n.getOpcode() == Opcodes.ASTORE) {
-                lastAstore = n;
-            } else if (n.getOpcode() == Opcodes.ANEWARRAY && anewarray == null) {
-                anewarray = n;
-            } else if (n instanceof LdcInsnNode && firstLdc == null) {
-                firstLdc = n;
+        int need = Type.getArgumentTypes(((MethodInsnNode) listOf).desc).length;
+        AbstractInsnNode n = listOf.getPrevious();
+        while (n != null && need > 0) {
+            final int op = n.getOpcode();
+            if (op == Opcodes.AASTORE) {
+                // varargs array build: the argument starts at its ANEWARRAY
+                AbstractInsnNode anewarray = n;
+                while (anewarray != null && anewarray.getOpcode() != Opcodes.ANEWARRAY) {
+                    anewarray = anewarray.getPrevious();
+                }
+                return anewarray;
             }
+            if (op == Opcodes.ASTORE) {
+                // Kotlin varargs array temp: the argument starts after the store
+                return n.getNext();
+            }
+            if (isSimpleValueProducer(n)) {
+                need--;
+                n = n.getPrevious();
+                continue;
+            }
+            return null;
         }
-        if (lastAstore != null) {
-            return lastAstore.getNext();
+        return need == 0 ? n.getNext() : null;
+    }
+
+    /**
+     * Whether the instruction produces exactly one value on the stack without consuming
+     * values produced elsewhere in the gate span (constants, loads, calls, field reads).
+     */
+    private static boolean isSimpleValueProducer(final AbstractInsnNode n) {
+        final int op = n.getOpcode();
+        if (op == -1) {
+            return false;
         }
-        return anewarray != null ? anewarray : firstLdc;
+        if (op >= 21 && op <= 25 || op >= 26 && op <= 45) {
+            return true; // ILOAD/LLOAD/FLOAD/DLOAD/ALOAD and their _0..3 forms
+        }
+        switch (op) {
+            case Opcodes.LDC:
+            case Opcodes.ACONST_NULL:
+            case Opcodes.BIPUSH: case Opcodes.SIPUSH:
+            case Opcodes.ICONST_M1: case Opcodes.ICONST_0: case Opcodes.ICONST_1:
+            case Opcodes.ICONST_2: case Opcodes.ICONST_3: case Opcodes.ICONST_4:
+            case Opcodes.ICONST_5:
+            case Opcodes.GETSTATIC:
+            case Opcodes.GETFIELD:
+            case Opcodes.INVOKESTATIC: case Opcodes.INVOKEVIRTUAL:
+            case Opcodes.INVOKESPECIAL: case Opcodes.INVOKEINTERFACE:
+            case Opcodes.INVOKEDYNAMIC:
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static Set<String> collectStrings(final AbstractInsnNode from,

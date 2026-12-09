@@ -87,6 +87,61 @@ public class SyntheticSweeperTest extends StripperTestFixture {
     }
 
     @Test
+    void shouldCleanTheDeserializeLambdaCasesOfRemovedMethodReferences() throws Exception {
+        final Path classes = compile("test/Order.java",
+                "package test;\n"
+                        + "import com.github.mictaege.jitter.api.OnlyIf;\n"
+                        + "public class Order {\n"
+                        + "  @OnlyIf(\"NASA\")\n"
+                        + "  public String getCarrier() { return \"DHL\"; }\n"
+                        + "  public String getId() { return \"id\"; }\n"
+                        + "}\n",
+                "test/Sample.java",
+                "package test;\n"
+                        + "import com.github.mictaege.jitter.api.OnlyIf;\n"
+                        + "import java.io.Serializable;\n"
+                        + "public class Sample {\n"
+                        + "  interface Accessor<T> extends Serializable {\n"
+                        + "    String get(T t);\n"
+                        + "  }\n"
+                        + "  @OnlyIf(\"NASA\")\n"
+                        + "  public void nasaRun(final Order o) {\n"
+                        + "    Accessor<Order> f = Order::getCarrier;\n"
+                        + "    f.get(o);\n"
+                        + "  }\n"
+                        + "  public void plainRun(final Order o) {\n"
+                        + "    Accessor<Order> f = Order::getId;\n"
+                        + "    f.get(o);\n"
+                        + "  }\n"
+                        + "}\n");
+
+        final StripContext ctx = loadCtx(classes);
+        OnlyIfRemover.removeOnlyIf(ctx);
+        SyntheticSweeper.cleanDeserializeLambda(ctx);
+
+        final MethodNode deserialize = node(ctx, "test/Sample").methods.stream()
+                .filter(m -> m.name.equals("$deserializeLambda$")).findFirst().orElse(null);
+        assertThat(deserialize, is(not(nullValue())));
+        final java.util.List<String> handles = new java.util.ArrayList<>();
+        deserialize.instructions.forEach(insn -> {
+            if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode) {
+                for (final Object arg : ((org.objectweb.asm.tree.InvokeDynamicInsnNode) insn).bsmArgs) {
+                    if (arg instanceof org.objectweb.asm.Handle) {
+                        final org.objectweb.asm.Handle h = (org.objectweb.asm.Handle) arg;
+                        handles.add(h.getOwner() + "#" + h.getName() + h.getDesc());
+                    }
+                }
+            }
+        });
+        // the removed method reference's case is neutralized - no dangling
+        // handle to the removed getter survives in $deserializeLambda$
+        assertThat(handles.stream().noneMatch(h -> h.startsWith("test/Order#getCarrier")), is(true));
+        assertThat(bytecode(deserialize), containsString("Invalid lambda deserialization"));
+        // the surviving method reference keeps its case
+        assertThat(handles.stream().anyMatch(h -> h.startsWith("test/Order#getId")), is(true));
+    }
+
+    @Test
     void shouldCleanSwitchMapEntriesOfRemovedEnumConstants() throws Exception {
         final Path classes = compile(
                 "test/Bearer.java",

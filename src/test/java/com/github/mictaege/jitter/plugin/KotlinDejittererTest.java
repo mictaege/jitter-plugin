@@ -688,6 +688,30 @@ public class KotlinDejittererTest {
     }
 
     @Test
+    void blockGateInsideLoopBodyIsResolved() throws Exception {
+        write("com/example/Gated.kt",
+                "package com.example\n"
+                + "\n"
+                + "import com.github.mictaege.jitter.api.Gate\n"
+                + "\n"
+                + "class Gated {\n"
+                + "  fun run() {\n"
+                + "    for (i in 0..1) {\n"
+                + "      Gate.onlyIf(listOf(\"NASA\")) { println(i) }\n"
+                + "    }\n"
+                + "    Gate.onlyIf(listOf(\"ESA\")) { println(\"EU\") }\n"
+                + "  }\n"
+                + "}\n");
+
+        final StripResult result = dejitter("Esa");
+
+        final String text = read("com/example/Gated.kt");
+        assertThat(text, not(containsString("onlyIf")));
+        assertThat(text, containsString("println(\"EU\")"));
+        assertThat(result.getErrors().isEmpty(), is(true));
+    }
+
+    @Test
     void valueGateViaStaticImportUnwrapsForListedFlavour() throws Exception {
         write("com/example/Gated.kt",
                 "package com.example\n"

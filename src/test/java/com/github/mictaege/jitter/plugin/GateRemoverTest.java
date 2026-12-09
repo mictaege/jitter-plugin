@@ -326,6 +326,70 @@ public class GateRemoverTest {
                 invoke(classes, "test.Gated", "text"), is("EU"));
     }
 
+    @Test
+    void valueGateAsEnumConstantArgumentKeepsNameAndOrdinal() throws Exception {
+        final Path classes = compile("test/Gated.java",
+                "package test;\n"
+                        + "import com.github.mictaege.jitter.api.Gate;\n"
+                        + "public class Gated {\n"
+                        + "  public enum GatedEnum {\n"
+                        + "    REGION(Gate.getOnlyIf(java.util.List.of(\"ESA\"), () -> \"EU\", () -> \"NONE-EU\"));\n"
+                        + "    private final String region;\n"
+                        + "    GatedEnum(String region) { this.region = region; }\n"
+                        + "    public String region() { return region; }\n"
+                        + "  }\n"
+                        + "  public static String region() { return GatedEnum.REGION.region(); }\n"
+                        + "}\n");
+
+        new BytecodeStripper().strip(classes);
+
+        assertThat("enum constant keeps name and ordinal, returns block branch",
+                invoke(classes, "test.Gated", "region"), is("EU"));
+    }
+
+    @Test
+    void valueGateInSwitchTryCatchAndTernaryPositions() throws Exception {
+        final Path classes = compile("test/Gated.java",
+                "package test;\n"
+                        + "import com.github.mictaege.jitter.api.Gate;\n"
+                        + "public class Gated {\n"
+                        + "  public String inSwitch(int code) {\n"
+                        + "    return switch (code) {\n"
+                        + "      case 1 -> Gate.getOnlyIf(java.util.List.of(\"ESA\"), () -> \"EU\", () -> \"NONE-EU\");\n"
+                        + "      default -> \"OTHER\";\n"
+                        + "    };\n"
+                        + "  }\n"
+                        + "  public String inTryCatch() {\n"
+                        + "    try {\n"
+                        + "      return Gate.getOnlyIf(java.util.List.of(\"ESA\"), () -> \"EU\", () -> \"NONE-EU\");\n"
+                        + "    } catch (RuntimeException e) {\n"
+                        + "      return \"ERR\";\n"
+                        + "    }\n"
+                        + "  }\n"
+                        + "  public String inTernary(boolean flag) {\n"
+                        + "    return flag\n"
+                        + "        ? Gate.getOnlyIf(java.util.List.of(\"ESA\"), () -> \"EU\", () -> \"NONE-EU\")\n"
+                        + "        : \"NO\";\n"
+                        + "  }\n"
+                        + "  public void blockGateInLoop() {\n"
+                        + "    for (int i = 0; i < 2; i++) {\n"
+                        + "      final int j = i;\n"
+                        + "      Gate.onlyIf(java.util.List.of(\"NASA\"), () -> System.out.println(j));\n"
+                        + "    }\n"
+                        + "  }\n"
+                        + "}\n");
+
+        new BytecodeStripper().strip(classes);
+
+        assertThat("switch case branch",
+                invoke(classes, "test.Gated", "inSwitch", new Class<?>[]{int.class}, 1), is("EU"));
+        assertThat("try body branch", invoke(classes, "test.Gated", "inTryCatch"), is("EU"));
+        assertThat("ternary branch",
+                invoke(classes, "test.Gated", "inTernary", new Class<?>[]{boolean.class}, true),
+                is("EU"));
+        invoke(classes, "test.Gated", "blockGateInLoop");
+    }
+
     private static boolean invokesSupplierGet(final ClassNode node, final String methodName) {
         final MethodNode method = method(node, methodName, null);
         if (method == null) {
@@ -345,11 +409,18 @@ public class GateRemoverTest {
 
     private static Object invoke(final Path classes, final String className,
                                  final String methodName) throws Exception {
+        return invoke(classes, className, methodName, new Class<?>[0], new Object[0]);
+    }
+
+    private static Object invoke(final Path classes, final String className,
+                                 final String methodName, final Class<?>[] paramTypes,
+                                 final Object... args) throws Exception {
         try (java.net.URLClassLoader loader = new java.net.URLClassLoader(
                 new java.net.URL[]{classes.toUri().toURL()},
                 GateRemoverTest.class.getClassLoader())) {
             final Class<?> cls = Class.forName(className, true, loader);
-            return cls.getMethod(methodName).invoke(cls.getDeclaredConstructor().newInstance());
+            return cls.getMethod(methodName, paramTypes)
+                    .invoke(cls.getDeclaredConstructor().newInstance(), args);
         }
     }
 

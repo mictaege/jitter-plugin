@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026.8
+
+- Fix false-positive dangling-reference violation for method references in removed gated code: neutralize the \$deserializeLambda\$ case when its bootstrap handle points at a removed class/member (e.g. `ImportOrder::getCarrier` in an `@OnlyIf` method)
+
+## 2026.7
+
+- Make Gate stripping/dejittering safe in any code position
+
 ## 2026.6
 
 - Fix cross-family dependency versions: reference shared version via project.version instead of hardcoded literals (2026.5 POMs pointed at 2026.4)

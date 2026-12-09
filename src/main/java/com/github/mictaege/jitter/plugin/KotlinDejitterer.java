@@ -13,6 +13,7 @@ import org.jetbrains.kotlin.name.Name;
 import org.jetbrains.kotlin.psi.KtAnnotationEntry;
 import org.jetbrains.kotlin.psi.KtBinaryExpression;
 import org.jetbrains.kotlin.psi.KtBlockExpression;
+import org.jetbrains.kotlin.psi.KtClassInitializer;
 import org.jetbrains.kotlin.psi.KtCallElement;
 import org.jetbrains.kotlin.psi.KtCallExpression;
 import org.jetbrains.kotlin.psi.KtCallableReferenceExpression;
@@ -265,6 +266,9 @@ public final class KotlinDejitterer implements KotlinDejitter {
             }
             if (decl instanceof KtNamedFunction) {
                 applyGateBlocks(ctx, (KtNamedFunction) decl);
+            }
+            if (decl instanceof KtClassInitializer) {
+                applyGateBlocks(ctx, (KtClassInitializer) decl);
             }
             if (decl instanceof KtClassOrObject && !(decl instanceof KtEnumEntry)) {
                 final KtCallElement alter = activeAlter(ctx, decl);
@@ -756,10 +760,29 @@ public final class KotlinDejitterer implements KotlinDejitter {
      * source is the plain source of the active flavour.
      */
     private void applyGateBlocks(final FileCtx ctx, final KtNamedFunction fn) {
-        if (activeFlavour.isEmpty() || !(fn.getBodyExpression() instanceof KtBlockExpression)) {
+        applyGateBlocks(ctx, fn, fn.getName());
+    }
+
+    private void applyGateBlocks(final FileCtx ctx, final KtClassInitializer init) {
+        applyGateBlocks(ctx, init, "init");
+    }
+
+    private void applyGateBlocks(final FileCtx ctx, final KtElement owner, final String ownerName) {
+        if (activeFlavour.isEmpty()) {
             return;
         }
-        for (final KtExpression st : ((KtBlockExpression) fn.getBodyExpression()).getStatements()) {
+        // gate blocks may sit in nested blocks (loops, if/when bodies), so
+        // walk every block of the owner, not just the top-level body
+        final List<KtBlockExpression> blocks = new ArrayList<>();
+        owner.accept(new KtTreeVisitorVoid() {
+            @Override
+            public void visitBlockExpression(final KtBlockExpression blockExpression) {
+                blocks.add(blockExpression);
+                super.visitBlockExpression(blockExpression);
+            }
+        });
+        for (final KtBlockExpression block : blocks) {
+        for (final KtExpression st : new ArrayList<>(block.getStatements())) {
             final KtCallExpression call = gateCall(ctx, st);
             if (call == null) {
                 continue;
@@ -784,14 +807,15 @@ public final class KotlinDejitterer implements KotlinDejitter {
                     end++;
                 }
                 ctx.edits.remove(start, end);
-                ctx.result.info("Remove gate block in " + fn.getName());
+                ctx.result.info("Remove gate block in " + ownerName);
             } else {
                 final String body = lambdaBodyText(call);
                 if (body != null) {
                     ctx.edits.replace(start, stmtEnd, body);
-                    ctx.result.info("Unwrap gate block in " + fn.getName());
+                    ctx.result.info("Unwrap gate block in " + ownerName);
                 }
             }
+        }
         }
     }
 

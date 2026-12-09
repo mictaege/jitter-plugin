@@ -65,6 +65,48 @@ final class SyntheticSweeper {
                 ctx.dirty.add(entry.getKey());
             }
         }
+        // A method reference (Owner::member) creates no lambda$ method: its
+        // case in $deserializeLambda$ carries a bootstrap handle directly to
+        // the referenced member. When the indy site was removed together
+        // with its gated owner, the case is dead as well and must be
+        // neutralized - otherwise the handle keeps a dangling reference to
+        // the removed member and leaks its name into the stripped artifact.
+        for (final ClassNode node : ctx.nodes.values()) {
+            for (final MethodNode method : node.methods) {
+                if (!"$deserializeLambda$".equals(method.name)) {
+                    continue;
+                }
+                if (neutralizeRemovedMemberCases(method, ctx)) {
+                    ctx.dirty.add(node.name);
+                }
+            }
+        }
+    }
+
+    private static boolean neutralizeRemovedMemberCases(final MethodNode method, final StripContext ctx) {
+        boolean changed = false;
+        for (final AbstractInsnNode insn : method.instructions) {
+            if (!(insn instanceof InvokeDynamicInsnNode)) {
+                continue;
+            }
+            for (final Object arg : ((InvokeDynamicInsnNode) insn).bsmArgs) {
+                if (arg instanceof Handle && isRemovedReference((Handle) arg, ctx)) {
+                    neutralizeCase(method, insn);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static boolean isRemovedReference(final Handle handle, final StripContext ctx) {
+        if (ctx.result.getRemovedClasses().contains(handle.getOwner())) {
+            return true;
+        }
+        final String key = handle.getOwner() + "." + handle.getName() + handle.getDesc();
+        return ctx.result.getRemovedMembers().contains(key)
+                || ctx.crossModuleRemovedMembers.contains(key);
     }
 
     /**
@@ -86,23 +128,27 @@ final class SyntheticSweeper {
                 if (arg instanceof Handle
                         && ((Handle) arg).getName().equals(name)
                         && ((Handle) arg).getDesc().equals(desc)) {
-                    final AbstractInsnNode areturn = insn.getNext();
-                    if (areturn == null || areturn.getOpcode() != Opcodes.ARETURN) {
-                        continue;
-                    }
-                    // NEW + DUP + LDC needs up to three more stack slots
-                    // than the original invokedynamic sequence
-                    method.maxStack = method.maxStack + 3;
-                    method.instructions.set(insn, new TypeInsnNode(Opcodes.NEW,
-                            "java/lang/IllegalArgumentException"));
-                    method.instructions.insertBefore(areturn, new InsnNode(Opcodes.DUP));
-                    method.instructions.insertBefore(areturn, new LdcInsnNode("Invalid lambda deserialization"));
-                    method.instructions.insertBefore(areturn, new MethodInsnNode(Opcodes.INVOKESPECIAL,
-                            "java/lang/IllegalArgumentException", "<init>", "(Ljava/lang/String;)V", false));
-                    method.instructions.set(areturn, new InsnNode(Opcodes.ATHROW));
+                    neutralizeCase(method, insn);
                 }
             }
         }
+    }
+
+    private static void neutralizeCase(final MethodNode method, final AbstractInsnNode insn) {
+        final AbstractInsnNode areturn = insn.getNext();
+        if (areturn == null || areturn.getOpcode() != Opcodes.ARETURN) {
+            return;
+        }
+        // NEW + DUP + LDC needs up to three more stack slots
+        // than the original invokedynamic sequence
+        method.maxStack = method.maxStack + 3;
+        method.instructions.set(insn, new TypeInsnNode(Opcodes.NEW,
+                "java/lang/IllegalArgumentException"));
+        method.instructions.insertBefore(areturn, new InsnNode(Opcodes.DUP));
+        method.instructions.insertBefore(areturn, new LdcInsnNode("Invalid lambda deserialization"));
+        method.instructions.insertBefore(areturn, new MethodInsnNode(Opcodes.INVOKESPECIAL,
+                "java/lang/IllegalArgumentException", "<init>", "(Ljava/lang/String;)V", false));
+        method.instructions.set(areturn, new InsnNode(Opcodes.ATHROW));
     }
 
     /**
