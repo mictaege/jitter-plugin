@@ -84,20 +84,26 @@ final class SyntheticSweeper {
     }
 
     private static boolean neutralizeRemovedMemberCases(final MethodNode method, final StripContext ctx) {
-        boolean changed = false;
+        // collect first, neutralize afterwards: the replacement rewrites the
+        // instruction list, and mutating it during the iteration would skip
+        // the next invokedynamic (exactly the second method reference of a
+        // removed method would survive)
+        final List<AbstractInsnNode> cases = new ArrayList<>();
         for (final AbstractInsnNode insn : method.instructions) {
             if (!(insn instanceof InvokeDynamicInsnNode)) {
                 continue;
             }
             for (final Object arg : ((InvokeDynamicInsnNode) insn).bsmArgs) {
                 if (arg instanceof Handle && isRemovedReference((Handle) arg, ctx)) {
-                    neutralizeCase(method, insn);
-                    changed = true;
+                    cases.add(insn);
                     break;
                 }
             }
         }
-        return changed;
+        for (final AbstractInsnNode insn : cases) {
+            neutralizeCase(method, insn);
+        }
+        return !cases.isEmpty();
     }
 
     private static boolean isRemovedReference(final Handle handle, final StripContext ctx) {
