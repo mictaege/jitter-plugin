@@ -135,6 +135,51 @@ public class KotlinDejittererTest {
     }
 
     @Test
+    void removesMethodReferencesToGatedMembersInsideGatedFunctions() throws Exception {
+        write("com/example/Order.kt",
+                "package com.example\n"
+                + "\n"
+                + "import com.github.mictaege.jitter.api.OnlyIf\n"
+                + "class Order {\n"
+                + "    @OnlyIf(\"Nasa\")\n"
+                + "    val carrier: String = \"DHL\"\n"
+                + "    @OnlyIf(\"Nasa\")\n"
+                + "    val paperInvoiceType: String = \"PAPER\"\n"
+                + "    val id: String = \"id\"\n"
+                + "}\n");
+        write("com/example/Sample.kt",
+                "package com.example\n"
+                + "\n"
+                + "import com.github.mictaege.jitter.api.OnlyIf\n"
+                + "class Sample {\n"
+                + "    @OnlyIf(\"Nasa\")\n"
+                + "    fun nasaRun(o: Order) {\n"
+                + "        val f = o::carrier\n"
+                + "        val g = o::paperInvoiceType\n"
+                + "        f()\n"
+                + "        g()\n"
+                + "    }\n"
+                + "    fun plainRun(o: Order) {\n"
+                + "        val f = o::id\n"
+                + "        f()\n"
+                + "    }\n"
+                + "}\n");
+
+        dejitter("Esa");
+
+        final String sample = read("com/example/Sample.kt");
+        assertThat(sample, not(containsString("nasaRun")));
+        assertThat(sample, not(containsString("::carrier")));
+        assertThat(sample, not(containsString("::paperInvoiceType")));
+        // the surviving callable reference to the surviving property stays
+        assertThat(sample, containsString("o::id"));
+        final String order = read("com/example/Order.kt");
+        assertThat(order, not(containsString("carrier")));
+        assertThat(order, not(containsString("paperInvoiceType")));
+        assertThat(order, containsString("val id: String"));
+    }
+
+    @Test
     void removesInactiveEnumEntries() throws Exception {
         write("com/example/Channel.kt",
                 "package com.example\n"

@@ -109,6 +109,51 @@ public class DejittererTest {
     }
 
     @Test
+    void removesMethodReferencesToGatedMembersInsideGatedMethods() throws Exception {
+        write("com/example/Order.java",
+                "package com.example;\n"
+                + "import com.github.mictaege.jitter.api.OnlyIf;\n"
+                + "public class Order {\n"
+                + "  @OnlyIf(\"Nasa\")\n"
+                + "  public String getCarrier() { return \"DHL\"; }\n"
+                + "  @OnlyIf(\"Nasa\")\n"
+                + "  public String getPaperInvoiceType() { return \"PAPER\"; }\n"
+                + "  public String getId() { return \"id\"; }\n"
+                + "}\n");
+        write("com/example/Sample.java",
+                "package com.example;\n"
+                + "import com.github.mictaege.jitter.api.OnlyIf;\n"
+                + "import java.io.Serializable;\n"
+                + "import java.util.function.Function;\n"
+                + "public class Sample {\n"
+                + "  @OnlyIf(\"Nasa\")\n"
+                + "  public void nasaRun(final Order o) {\n"
+                + "    Function<Order, String> f = Order::getCarrier;\n"
+                + "    Function<Order, String> g = Order::getPaperInvoiceType;\n"
+                + "    f.apply(o);\n"
+                + "    g.apply(o);\n"
+                + "  }\n"
+                + "  public void plainRun(final Order o) {\n"
+                + "    Function<Order, String> f = Order::getId;\n"
+                + "    f.apply(o);\n"
+                + "  }\n"
+                + "}\n");
+
+        dejitter("Esa");
+
+        final String sample = read("com/example/Sample.java");
+        assertThat(sample, not(containsString("nasaRun")));
+        assertThat(sample, not(containsString("getCarrier")));
+        assertThat(sample, not(containsString("getPaperInvoiceType")));
+        // the surviving method reference to the surviving getter stays
+        assertThat(sample, containsString("Order::getId"));
+        final String order = read("com/example/Order.java");
+        assertThat(order, not(containsString("getCarrier")));
+        assertThat(order, not(containsString("getPaperInvoiceType")));
+        assertThat(order, containsString("getId"));
+    }
+
+    @Test
     void removesTheWholePackageOfAnInactivePackageInfo() throws Exception {
         write("com/example/nasa/package-info.java",
                 "@com.github.mictaege.jitter.api.OnlyIf(\"Nasa\")\n"

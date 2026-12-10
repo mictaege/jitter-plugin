@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.9
+
+- Fix false-positive dangling-reference violations for method references in removed gated code: neutralize the `$deserializeLambda$` case when its bootstrap handle points at a removed class/member (e.g. `ImportOrder::getCarrier` / `ImportOrder::getPaperInvoiceType` in an `@OnlyIf` method), including several method references in the same removed method
+
 ## 2026.8
 
 - Fix false-positive dangling-reference violation for method references in removed gated code: neutralize the \$deserializeLambda\$ case when its bootstrap handle points at a removed class/member (e.g. `ImportOrder::getCarrier` in an `@OnlyIf` method)

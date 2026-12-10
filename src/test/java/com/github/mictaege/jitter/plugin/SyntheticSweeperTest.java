@@ -94,6 +94,8 @@ public class SyntheticSweeperTest extends StripperTestFixture {
                         + "public class Order {\n"
                         + "  @OnlyIf(\"NASA\")\n"
                         + "  public String getCarrier() { return \"DHL\"; }\n"
+                        + "  @OnlyIf(\"NASA\")\n"
+                        + "  public String getPaperInvoiceType() { return \"PAPER\"; }\n"
                         + "  public String getId() { return \"id\"; }\n"
                         + "}\n",
                 "test/Sample.java",
@@ -107,7 +109,9 @@ public class SyntheticSweeperTest extends StripperTestFixture {
                         + "  @OnlyIf(\"NASA\")\n"
                         + "  public void nasaRun(final Order o) {\n"
                         + "    Accessor<Order> f = Order::getCarrier;\n"
+                        + "    Accessor<Order> g = Order::getPaperInvoiceType;\n"
                         + "    f.get(o);\n"
+                        + "    g.get(o);\n"
                         + "  }\n"
                         + "  public void plainRun(final Order o) {\n"
                         + "    Accessor<Order> f = Order::getId;\n"
@@ -136,6 +140,7 @@ public class SyntheticSweeperTest extends StripperTestFixture {
         // the removed method reference's case is neutralized - no dangling
         // handle to the removed getter survives in $deserializeLambda$
         assertThat(handles.stream().noneMatch(h -> h.startsWith("test/Order#getCarrier")), is(true));
+        assertThat(handles.stream().noneMatch(h -> h.startsWith("test/Order#getPaperInvoiceType")), is(true));
         assertThat(bytecode(deserialize), containsString("Invalid lambda deserialization"));
         // the surviving method reference keeps its case
         assertThat(handles.stream().anyMatch(h -> h.startsWith("test/Order#getId")), is(true));
